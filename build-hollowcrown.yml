@@ -1,0 +1,127 @@
+name: Build the Hollow Crown app
+on:
+  push:
+    branches: [main, master]
+    paths: ['.github/workflows/build-hollowcrown.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+concurrency: { group: hollowcrown-app, cancel-in-progress: true }
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the setup
+        env: { KEY: '${{ secrets.GILLPLE_KEY }}' }
+        run: |
+          OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr A-Z a-z)
+          NAME=$(echo "${GITHUB_REPOSITORY#*/}" | tr A-Z a-z)
+          if [ "$NAME" != "$OWNER.github.io" ]; then echo "::error::This file has to go in the repository named $OWNER.github.io, the same one Gillple is in."; exit 1; fi
+          if [ -z "$KEY" ]; then echo "::error::The GILLPLE_KEY secret is missing. It is the same one the Gillple app uses."; exit 1; fi
+          if [ ! -f hollowcrown.html ]; then echo "::error::hollowcrown.html is missing. Upload it to the main page of this repository, then open Actions, pick this job and press Re-run."; exit 1; fi
+          echo "HOST=$OWNER.github.io" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Tell the website about the app
+        env:
+          KEY: '${{ secrets.GILLPLE_KEY }}'
+          GH_TOKEN: '${{ github.token }}'
+        run: |
+          KEY=$(printf %s "$KEY" | tr -d '[:space:]')
+          PASS="${KEY%%:*}"; echo "::add-mask::$PASS"
+          printf %s "${KEY#*:}" | base64 -d > "$RUNNER_TEMP/app.p12" || true
+          PRINT=$(keytool -list -v -keystore "$RUNNER_TEMP/app.p12" -storepass "$PASS" -alias gillple 2>/dev/null | grep -o 'SHA256: .*' | cut -d' ' -f2 || true)
+          rm -f "$RUNNER_TEMP/app.p12"
+          [ -n "$PRINT" ] || { echo "::error::The GILLPLE_KEY secret could not be read."; exit 1; }
+          export PRINT
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          DONE=no
+          for i in 1 2 3 4 5; do
+            git fetch -q origin "$GITHUB_REF_NAME" && git reset -q --hard "origin/$GITHUB_REF_NAME"
+            python3 - <<'PY'
+          import base64, json, os, re
+          page = open('hollowcrown.html', encoding='utf-8').read(2000000)
+          icon = re.search(r'rel="icon"[^>]*base64,([A-Za-z0-9+/=]+)', page)
+          open('hollowcrown-icon.png', 'wb').write(base64.b64decode(icon.group(1)))
+          path = '.well-known/assetlinks.json'
+          links = json.load(open(path)) if os.path.exists(path) else []
+          links = [l for l in links if l.get('target', {}).get('package_name') != 'com.fg2gerard.hollowcrown']
+          links.append({'relation': ['delegate_permission/common.handle_all_urls'], 'target': {'namespace': 'android_app', 'package_name': 'com.fg2gerard.hollowcrown', 'sha256_cert_fingerprints': [os.environ['PRINT']]}})
+          os.makedirs('.well-known', exist_ok=True)
+          json.dump(links, open(path, 'w'))
+          dark = '#120c0a'
+          json.dump({'name': 'Echoes of the Hollow Crown', 'short_name': 'Hollow Crown', 'id': '/hollowcrown.html', 'start_url': '/hollowcrown.html?app=quest', 'scope': '/hollowcrown.html', 'display': 'standalone', 'orientation': 'landscape', 'background_color': dark, 'theme_color': dark, 'icons': [{'src': '/hollowcrown-icon.png', 'sizes': '512x512', 'type': 'image/png'}]}, open('hollowcrown.webmanifest', 'w'), indent=2)
+          PY
+            git add .well-known/assetlinks.json hollowcrown.webmanifest hollowcrown-icon.png
+            if git diff --cached --quiet; then DONE=yes; break; fi
+            git commit -q -m "Connect the Hollow Crown app to the website"
+            if git push -q origin "HEAD:$GITHUB_REF_NAME"; then DONE=yes; gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" > /dev/null || true; break; fi
+            sleep 5
+          done
+          [ "$DONE" = yes ] || { echo "::error::The website files could not be saved. Run this job again."; exit 1; }
+      - name: Get Meta's app maker
+        run: |
+          npm install --global @meta-quest/bubblewrap-cli@1.24.1
+          [ -e "$ANDROID_HOME/bin" ] || ln -s "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/bin"
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$SDK" --licenses > /dev/null || true
+          (yes || true) | "$SDK" --install "build-tools;34.0.0" "build-tools;35.0.0" "platforms;android-32" > /dev/null || true
+          ls "$ANDROID_HOME/build-tools/34.0.0/zipalign"
+          mkdir -p ~/.bubblewrap
+          printf '{"jdkPath":"%s","androidSdkPath":"%s"}' "$JAVA_HOME" "$ANDROID_HOME" > ~/.bubblewrap/config.json
+      - name: Wait for the website
+        run: |
+          for i in $(seq 60); do
+            if curl -fsS "https://$HOST/.well-known/assetlinks.json" | grep -q com.fg2gerard.hollowcrown && curl -fsS "https://$HOST/hollowcrown.webmanifest" | grep -q Hollow && curl -fsSI "https://$HOST/hollowcrown.html" > /dev/null; then echo "The website is ready."; exit 0; fi
+            sleep 15
+          done
+          echo "::error::https://$HOST/hollowcrown.html is not online yet. Wait a few minutes, then press Re-run on this job."; exit 1
+      - name: Build the app
+        env: { KEY: '${{ secrets.GILLPLE_KEY }}' }
+        run: |
+          KEY=$(printf %s "$KEY" | tr -d '[:space:]')
+          PASS="${KEY%%:*}"; echo "::add-mask::$PASS"
+          printf %s "${KEY#*:}" | base64 -d > "$RUNNER_TEMP/app.p12"
+          export BUBBLEWRAP_KEYSTORE_PASSWORD="$PASS" BUBBLEWRAP_KEY_PASSWORD="$PASS" STAMP="$GITHUB_RUN_NUMBER"
+          python3 -m http.server 8123 --bind 127.0.0.1 > /dev/null 2>&1 &
+          SERVER=$!; sleep 1
+          rm -rf "$RUNNER_TEMP/app"; mkdir "$RUNNER_TEMP/app"; cd "$RUNNER_TEMP/app"
+          python3 - <<'PY'
+          import json, os
+          host = os.environ['HOST']; n = int(os.environ['STAMP']); dark = '#120C0A'
+          json.dump({
+              'packageId': 'com.fg2gerard.hollowcrown', 'applicationId': '0', 'host': host, 'name': 'Hollow Crown', 'launcherName': 'Hollow Crown',
+              'display': 'standalone', 'themeColor': dark, 'themeColorDark': dark, 'navigationColor': dark, 'navigationColorDark': dark,
+              'navigationDividerColor': dark, 'navigationDividerColorDark': dark, 'backgroundColor': dark,
+              'enableNotifications': False, 'enableMicrophone': False, 'enableXRScene': False,
+              'startUrl': '/hollowcrown.html?app=quest', 'iconUrl': 'http://127.0.0.1:8123/hollowcrown-icon.png', 'splashScreenFadeOutDuration': 300,
+              'signingKey': {'path': os.environ['RUNNER_TEMP'] + '/app.p12', 'alias': 'gillple'},
+              'appVersion': '1.%d' % n, 'appVersionCode': 1000 + n, 'shortcuts': [], 'generatorApp': 'bubblewrap-cli',
+              'webManifestUrl': 'https://%s/hollowcrown.webmanifest' % host, 'fullScopeUrl': 'https://%s/hollowcrown.html' % host, 'fallbackType': 'customtabs',
+              'features': {}, 'alphaDependencies': {'enabled': False},
+              'enableSiteSettingsShortcut': False, 'isChromeOSOnly': False, 'isMetaQuest': True, 'horizonOSAppMode': 'immersive',
+              'minSdkVersion': 29, 'orientation': 'landscape', 'fingerprints': [], 'additionalTrustedOrigins': [], 'retainedBundles': []
+          }, open('twa-manifest.json', 'w'), indent=2)
+          PY
+          bubblewrap update --skipVersionUpgrade < /dev/null
+          sed -i 's/jcenter()/mavenCentral()/g' build.gradle
+          bubblewrap build --skipPwaValidation --signingKeyPath "$RUNNER_TEMP/app.p12" --signingKeyAlias gillple < /dev/null
+          kill $SERVER; rm -f "$RUNNER_TEMP/app.p12"
+          cp app-release-signed.apk "$GITHUB_WORKSPACE/HollowCrown.apk"
+      - name: Check that it starts in VR
+        run: |
+          B="$ANDROID_HOME/build-tools/34.0.0"
+          "$B/apksigner" verify --print-certs HollowCrown.apk
+          "$B/aapt2" dump xmltree --file AndroidManifest.xml HollowCrown.apk > tree.txt
+          grep -q 'com.oculus.intent.category.VR' tree.txt && grep -q 'horizonos.pwa.APP_MODE' tree.txt
+      - name: Put it on the Releases page
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          gh release delete hollowcrown --yes --cleanup-tag 2> /dev/null || true
+          gh release create hollowcrown HollowCrown.apk --title "Hollow Crown for Meta Quest" --notes "Starts right in the game, in VR. Needs internet. Install it on the Quest with SideQuest." --latest=false
